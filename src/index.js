@@ -4,7 +4,7 @@ const CORS = {
   "access-control-allow-methods": "GET,POST,OPTIONS"
 };
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const SEARCH_TTL = 600;
 const DETAIL_TTL = 1800;
 const HEALTH_TTL = 60;
@@ -231,6 +231,76 @@ async function protectedDivarFetch(url, { ttl, cacheNamespace }) {
   }
 }
 
+
+function extractPreloadedState(html) {
+  const m = html.match(/window\.__PRELOADED_STATE__\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch { return null; }
+}
+
+function postsFromPreloaded(state) {
+  const out = [];
+  const seen = new Set();
+  const widgets = state?.nb?.listWidgets || [];
+  for (const w of widgets) {
+    const d = w?.data?.dto?.data;
+    const token = d?.token || d?.action?.payload?.token;
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    out.push({
+      token,
+      title: d?.title || d?.action?.payload?.web_info?.title || null,
+      middle_description_text: d?.middle_description_text || null,
+      top_description_text: d?.top_description_text || null,
+      bottom_description_text: d?.bottom_description_text || null
+    });
+  }
+  return out;
+}
+
+async function protectedPublicSearch(query, cityValue) {
+  const url = `https://divar.ir/s/${encodeURIComponent(cityValue)}?q=${encodeURIComponent(query)}`;
+  const cacheKey = `https://cache.local/public-search/${encodeURIComponent(url)}`;
+  const cached = await cacheGet(cacheKey);
+  if (cached) return cached;
+
+  if (inflight.has(cacheKey)) {
+    const shared = await inflight.get(cacheKey);
+    return { ...shared, coalesced: true };
+  }
+
+  const promise = (async () => {
+    if (Date.now() < circuitOpenUntil) {
+      return { ok: false, status: 503, error: "Upstream circuit breaker is open; retry later.", circuit_open: true };
+    }
+
+    let last = null;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      last = await upstreamOnce(url, { headers: { accept: "text/html,application/xhtml+xml" } });
+      if (last.ok) {
+        consecutiveFailures = 0;
+        const state = extractPreloadedState(last.text);
+        if (!state) return { ok: false, status: 502, error: "Could not parse Divar public search page" };
+        const result = { ok: true, status: last.status, data: state, cache_hit: false };
+        await cachePut(cacheKey, result, SEARCH_TTL);
+        return result;
+      }
+      if (!retryableStatus(last.status) || attempt === MAX_RETRIES) break;
+      const retryAfter = safeRetryAfter(last.retryAfter);
+      const exponential = Math.min(1500 * (2 ** attempt), 6000);
+      const jitter = Math.floor(Math.random() * 350);
+      await sleep(Math.max(retryAfter, exponential + jitter));
+    }
+
+    consecutiveFailures++;
+    if (consecutiveFailures >= CIRCUIT_THRESHOLD) circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    return { ok: false, status: last?.status || 0, error: String(last?.text || "Public search failed").slice(0, 300) };
+  })();
+
+  inflight.set(cacheKey, promise);
+  try { return await promise; } finally { inflight.delete(cacheKey); }
+}
+
 function collectPosts(x) {
   const a = [];
   const seen = new Set();
@@ -298,28 +368,43 @@ async function searchAds(args) {
     { ttl: SEARCH_TTL, cacheNamespace: "search" }
   );
 
-  if (!r.ok) {
-    return {
-      upstream_error: true,
-      status: r.status,
-      message: r.error,
-      retryable: Boolean(r.retryable),
-      circuit_open: Boolean(r.circuit_open),
-      items: []
-    };
+  let items = [];
+  let source = "api";
+  let cacheHit = Boolean(r.cache_hit);
+  let coalesced = Boolean(r.coalesced);
+
+  if (r.ok) {
+    items = collectPosts(r.data).map(normalizePost).filter(x => x.token);
   }
 
-  const items = collectPosts(r.data)
-    .map(normalizePost)
-    .filter(x => x.token)
-    .slice(0, limit);
+  if (!r.ok || items.length === 0) {
+    const pub = await protectedPublicSearch(query, cityValue);
+    if (pub.ok) {
+      source = "public-page";
+      cacheHit = Boolean(pub.cache_hit);
+      coalesced = Boolean(pub.coalesced);
+      items = postsFromPreloaded(pub.data).map(normalizePost).filter(x => x.token);
+    } else if (!r.ok) {
+      return {
+        upstream_error: true,
+        status: pub.status || r.status,
+        message: pub.error || r.error,
+        retryable: Boolean(r.retryable),
+        circuit_open: Boolean(pub.circuit_open || r.circuit_open),
+        items: []
+      };
+    }
+  }
+
+  items = items.slice(0, limit);
 
   return {
     query,
     city: cityValue,
     count: items.length,
-    cache_hit: Boolean(r.cache_hit),
-    coalesced: Boolean(r.coalesced),
+    source,
+    cache_hit: cacheHit,
+    coalesced,
     items
   };
 }
