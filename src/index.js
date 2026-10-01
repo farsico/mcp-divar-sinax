@@ -4,6 +4,20 @@ const CORS = {
   "access-control-allow-methods": "GET,POST,OPTIONS"
 };
 
+const VERSION = "1.1.0";
+const SEARCH_TTL = 600;
+const DETAIL_TTL = 1800;
+const HEALTH_TTL = 60;
+const MIN_UPSTREAM_GAP_MS = 1200;
+const MAX_RETRIES = 2;
+const CIRCUIT_THRESHOLD = 3;
+const CIRCUIT_OPEN_MS = 60000;
+
+let lastUpstreamAt = 0;
+let consecutiveFailures = 0;
+let circuitOpenUntil = 0;
+const inflight = new Map();
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -49,36 +63,178 @@ const tools = [
   },
   {
     name: "health_check",
-    description: "Check upstream Divar API health.",
+    description: "Check upstream Divar API health with a short cache.",
     inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: true }
   }
 ];
 
-async function divarFetch(url, init = {}) {
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function retryableStatus(status) {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function safeRetryAfter(value) {
+  if (!value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.min(Math.max(seconds * 1000, 0), 8000);
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), 8000);
+  return 0;
+}
+
+async function paceUpstream() {
+  const elapsed = Date.now() - lastUpstreamAt;
+  const wait = MIN_UPSTREAM_GAP_MS - elapsed;
+  if (wait > 0) await sleep(wait);
+  lastUpstreamAt = Date.now();
+}
+
+function sanitizedClone(value) {
+  if (Array.isArray(value)) return value.map(sanitizedClone);
+  if (!value || typeof value !== "object") return value;
+
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (/phone|mobile|contact_number|contactNumber|phone_number|chat/i.test(key)) continue;
+    out[key] = sanitizedClone(val);
+  }
+  return out;
+}
+
+async function cacheGet(key) {
   try {
-    const r = await fetch(url, {
-      ...init,
+    const hit = await caches.default.match(new Request(key));
+    if (!hit) return null;
+    const data = await hit.json();
+    return { ...data, cache_hit: true };
+  } catch {
+    return null;
+  }
+}
+
+async function cachePut(key, value, ttl) {
+  try {
+    const response = new Response(JSON.stringify(value), {
       headers: {
-        "user-agent": "Mozilla/5.0",
-        "accept": "application/json",
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${ttl}`
+      }
+    });
+    await caches.default.put(new Request(key), response);
+  } catch {
+    // Cache failure must never break the MCP request.
+  }
+}
+
+async function upstreamOnce(url, init = {}) {
+  await paceUpstream();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        accept: "application/json",
         ...(init.headers || {})
       }
     });
-    const txt = await r.text();
-    if (!r.ok) return { ok: false, status: r.status, error: txt.slice(0, 300) };
-    try {
-      return { ok: true, status: r.status, data: JSON.parse(txt) };
-    } catch {
-      return { ok: false, status: r.status, error: "Invalid JSON from upstream" };
+
+    const text = await response.text();
+    return {
+      ok: response.ok,
+      status: response.status,
+      retryAfter: response.headers.get("retry-after"),
+      text
+    };
+  } catch (error) {
+    return { ok: false, status: 0, retryAfter: null, text: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAndParse(url) {
+  if (Date.now() < circuitOpenUntil) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Upstream circuit breaker is open; retry later.",
+      circuit_open: true,
+      retry_after_ms: circuitOpenUntil - Date.now()
+    };
+  }
+
+  let last = null;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    last = await upstreamOnce(url);
+
+    if (last.ok) {
+      consecutiveFailures = 0;
+      try {
+        return { ok: true, status: last.status, data: JSON.parse(last.text) };
+      } catch {
+        return { ok: false, status: last.status, error: "Invalid JSON from upstream" };
+      }
     }
-  } catch (e) {
-    return { ok: false, status: 0, error: String(e) };
+
+    if (!retryableStatus(last.status) || attempt === MAX_RETRIES) break;
+
+    const retryAfter = safeRetryAfter(last.retryAfter);
+    const exponential = Math.min(1500 * (2 ** attempt), 6000);
+    const jitter = Math.floor(Math.random() * 350);
+    await sleep(Math.max(retryAfter, exponential + jitter));
+  }
+
+  consecutiveFailures++;
+  if (consecutiveFailures >= CIRCUIT_THRESHOLD) {
+    circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+  }
+
+  return {
+    ok: false,
+    status: last?.status || 0,
+    error: String(last?.text || "Upstream request failed").slice(0, 300),
+    retryable: retryableStatus(last?.status || 0),
+    circuit_open: Date.now() < circuitOpenUntil
+  };
+}
+
+async function protectedDivarFetch(url, { ttl, cacheNamespace }) {
+  const cacheKey = `https://cache.local/${cacheNamespace}/${encodeURIComponent(url)}`;
+  const cached = await cacheGet(cacheKey);
+  if (cached) return cached;
+
+  if (inflight.has(cacheKey)) {
+    const shared = await inflight.get(cacheKey);
+    return { ...shared, coalesced: true };
+  }
+
+  const promise = (async () => {
+    const result = await fetchAndParse(url);
+    if (result.ok) {
+      const stored = { ...result, cache_hit: false };
+      await cachePut(cacheKey, stored, ttl);
+      return stored;
+    }
+    return result;
+  })();
+
+  inflight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inflight.delete(cacheKey);
   }
 }
 
 function collectPosts(x) {
   const a = [];
+  const seen = new Set();
+
   const walk = (v) => {
     if (!v) return;
     if (Array.isArray(v)) {
@@ -86,9 +242,16 @@ function collectPosts(x) {
       return;
     }
     if (typeof v !== "object") return;
-    if (v.data?.token && v.data?.title) a.push(v.data);
+
+    const token = v.data?.token || v.data?.action?.payload?.token;
+    if (token && v.data?.title && !seen.has(token)) {
+      seen.add(token);
+      a.push(v.data);
+    }
+
     for (const k of Object.keys(v)) walk(v[k]);
   };
+
   walk(x);
   return a;
 }
@@ -101,6 +264,7 @@ function normalizePost(p) {
   const token = p.token || p.action?.payload?.token;
   const title = p.title || p.web_image?.alt || null;
   let price = null;
+
   for (const v of [p.middle_description_text, p.description, p.top_description_text, p.price]) {
     if (typeof v === "string") {
       const d = pdigits(v).replace(/[^0-9]/g, "");
@@ -111,6 +275,7 @@ function normalizePost(p) {
       }
     }
   }
+
   return {
     token,
     title,
@@ -120,47 +285,105 @@ function normalizePost(p) {
 }
 
 async function searchAds(args) {
-  const city = encodeURIComponent(args.city || "tehran");
-  const q = encodeURIComponent(args.query);
-  const r = await divarFetch(`https://api.divar.ir/v8/web-search/${city}?query=${q}`);
-  if (!r.ok) return { upstream_error: true, status: r.status, message: r.error, items: [] };
+  const query = String(args.query || "").trim();
+  if (!query) return { error: "query is required", items: [] };
 
-  const items = collectPosts(r.data)
-    .map(normalizePost)
-    .filter(x => x.token)
-    .slice(0, args.limit || 10);
+  const cityValue = String(args.city || "tehran").trim();
+  const limit = Math.max(1, Math.min(Number(args.limit) || 10, 30));
+  const city = encodeURIComponent(cityValue);
+  const q = encodeURIComponent(query);
 
-  return { query: args.query, city: args.city || "tehran", count: items.length, items };
-}
+  const r = await protectedDivarFetch(
+    `https://api.divar.ir/v8/web-search/${city}?query=${q}`,
+    { ttl: SEARCH_TTL, cacheNamespace: "search" }
+  );
 
-async function adDetails(args) {
-  const r = await divarFetch(`https://api.divar.ir/v8/posts-v2/web/${encodeURIComponent(args.token)}`);
   if (!r.ok) {
     return {
       upstream_error: true,
       status: r.status,
       message: r.error,
-      token: args.token,
-      url: `https://divar.ir/v/${args.token}`
+      retryable: Boolean(r.retryable),
+      circuit_open: Boolean(r.circuit_open),
+      items: []
     };
   }
 
+  const items = collectPosts(r.data)
+    .map(normalizePost)
+    .filter(x => x.token)
+    .slice(0, limit);
+
   return {
-    token: args.token,
-    title: r.data?.seo?.title || r.data?.title || null,
-    description: r.data?.seo?.description || r.data?.description || null,
-    url: `https://divar.ir/v/${args.token}`,
-    data: r.data
+    query,
+    city: cityValue,
+    count: items.length,
+    cache_hit: Boolean(r.cache_hit),
+    coalesced: Boolean(r.coalesced),
+    items
+  };
+}
+
+async function adDetails(args) {
+  const token = String(args.token || "").trim();
+  if (!token) return { error: "token is required" };
+
+  const r = await protectedDivarFetch(
+    `https://api.divar.ir/v8/posts-v2/web/${encodeURIComponent(token)}`,
+    { ttl: DETAIL_TTL, cacheNamespace: "detail" }
+  );
+
+  if (!r.ok) {
+    return {
+      upstream_error: true,
+      status: r.status,
+      message: r.error,
+      retryable: Boolean(r.retryable),
+      circuit_open: Boolean(r.circuit_open),
+      token,
+      url: `https://divar.ir/v/${token}`
+    };
+  }
+
+  const clean = sanitizedClone(r.data);
+  return {
+    token,
+    title: clean?.seo?.title || clean?.title || null,
+    description: clean?.seo?.description || clean?.description || null,
+    url: `https://divar.ir/v/${token}`,
+    cache_hit: Boolean(r.cache_hit),
+    coalesced: Boolean(r.coalesced),
+    data: clean
+  };
+}
+
+async function healthCheck() {
+  const r = await protectedDivarFetch(
+    "https://api.divar.ir/v8/web-search/tehran?query=test",
+    { ttl: HEALTH_TTL, cacheNamespace: "health" }
+  );
+
+  return {
+    upstream_ok: r.ok,
+    status: r.status,
+    error: r.ok ? null : r.error,
+    cache_hit: Boolean(r.cache_hit),
+    circuit_open: Boolean(r.circuit_open),
+    protection: {
+      min_gap_ms: MIN_UPSTREAM_GAP_MS,
+      max_retries: MAX_RETRIES,
+      circuit_threshold: CIRCUIT_THRESHOLD,
+      circuit_open_ms: CIRCUIT_OPEN_MS,
+      search_cache_seconds: SEARCH_TTL,
+      detail_cache_seconds: DETAIL_TTL
+    }
   };
 }
 
 async function callTool(name, args) {
   if (name === "search_ads") return searchAds(args);
   if (name === "ad_details") return adDetails(args);
-  if (name === "health_check") {
-    const r = await divarFetch("https://api.divar.ir/v8/web-search/tehran?query=test");
-    return { upstream_ok: r.ok, status: r.status, error: r.ok ? null : r.error };
-  }
+  if (name === "health_check") return healthCheck();
   return { error: `Unknown tool: ${name}`, available: tools.map(x => x.name) };
 }
 
@@ -173,16 +396,12 @@ export default {
     }
 
     if (req.method === "GET" && u.pathname === "/health") {
-      const r = await divarFetch("https://api.divar.ir/v8/web-search/tehran?query=test");
+      const upstream = await healthCheck();
       return json({
         ok: true,
         service: "mcp-divar-sinax",
-        version: "1.0.0",
-        upstream: {
-          ok: r.ok,
-          status: r.status,
-          error: r.ok ? null : r.error
-        }
+        version: VERSION,
+        upstream
       });
     }
 
@@ -190,6 +409,7 @@ export default {
       return json({
         ok: true,
         service: "mcp-divar-sinax",
+        version: VERSION,
         mcp: "/mcp",
         health: "/health"
       });
@@ -215,7 +435,7 @@ export default {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "mcp-divar-sinax", version: "1.0.0" }
+          serverInfo: { name: "mcp-divar-sinax", version: VERSION }
         }
       });
     }
