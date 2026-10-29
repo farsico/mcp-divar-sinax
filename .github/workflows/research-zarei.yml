@@ -1,0 +1,68 @@
+name: One-time Divar MCP search for Zarei
+on:
+  push:
+    branches:
+      - research-zarei-20261029
+  workflow_dispatch:
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Call existing Divar MCP Worker
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, urllib.error, re
+          endpoint='https://mcp-divar-sinax.arvandcorp.workers.dev/mcp'
+          def call(tool,args):
+              body=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}).encode()
+              req=urllib.request.Request(endpoint, data=body,headers={"Content-Type":"application/json","Accept":"application/json, text/event-stream"})
+              try:
+                  with urllib.request.urlopen(req,timeout=40) as r: txt=r.read().decode('utf-8')
+                  obj=json.loads(next(x[6:] for x in txt.splitlines() if x.startswith('data: ')))
+                  return json.loads(obj['result']['content'][0]['text'])
+              except Exception as e: return {'error':repr(e)}
+          queries=[
+            ('tehran','فروش سوله شهرک صنعتی صفادشت'),
+            ('tehran','فروش سوله صفادشت'),
+            ('tehran','فروش سوله شهریار'),
+            ('tehran','فروش سوله شهرقدس'),
+            ('tehran','فروش سوله احمدآباد مستوفی'),
+            ('tehran','فروش سوله سعیدآباد'),
+            ('tehran','فروش سوله باغستان'),
+            ('tehran','فروش سوله نصیرآباد'),
+            ('tehran','سوله جاده مخصوص'),
+            ('karaj','فروش سوله صفادشت'),
+            ('malard','فروش سوله صفادشت'),
+            ('shahriar','فروش سوله صنعتی'),
+          ]
+          all_items={}
+          for city,q in queries:
+              result=call('search_ads',{'query':q,'city':city,'limit':30})
+              print('SEARCH',json.dumps({'city':city,'query':q,'count':result.get('count'), 'error':result.get('error'), 'upstream_error':result.get('upstream_error'),'items':result.get('items',[])},ensure_ascii=False),flush=True)
+              for item in result.get('items',[]):
+                  if item.get('token'): all_items[item['token']]=item
+              time.sleep(1.5)
+          print('UNIQUE_COUNT',len(all_items),flush=True)
+          candidates=[]
+          for token,item in all_items.items():
+              title=item.get('title','')
+              if re.search(r'سوله|صنعتی|کارخانه|کارگاه',title):
+                  candidates.append((token,item))
+          # Prioritize apparent sale, matched surface, and region.
+          def score(x):
+              t=x[1].get('title','')
+              return 4*bool(re.search(r'۷۰۰|۸۰۰|۹۰۰|۱۰۰۰|۱۲۰۰|۱۵۰۰|۲۰۰۰|2500|1500|1000|2000',t))+2*bool('فروش' in t)+2*bool('شهرک' in t)
+          candidates.sort(key=score,reverse=True)
+          print('DETAIL_CANDIDATES',len(candidates),flush=True)
+          for token,item in candidates[:35]:
+              result=call('ad_details',{'token':token})
+              data=result.get('data',{})
+              # Keep user-facing full textual properties but truncate exceptionally large payloads.
+              sections=data.get('sections',[]) if isinstance(data,dict) else []
+              out={'token':token,'title':item.get('title'),'price_toman':item.get('price_toman'),'url':item.get('url'),'detail_title':result.get('title'),'description':result.get('description'),'seo':data.get('seo',{}) if isinstance(data,dict) else {},'sections':sections,'error':result.get('error'),'upstream_error':result.get('upstream_error')}
+              line=json.dumps(out,ensure_ascii=False,separators=(',',':'))
+              print('DETAIL',line[:12000],flush=True)
+              time.sleep(1.5)
+          PY
